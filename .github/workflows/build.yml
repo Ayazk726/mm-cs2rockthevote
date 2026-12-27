@@ -97,6 +97,24 @@ jobs:
           git config --global --add safe.directory "*"
           git submodule update --init --depth 1 mm-utils
 
-      - uses: ./mm-utils/build/ci/release
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
         with:
-          artifact: cs2rtv
+          path: artifacts
+
+      - name: Create archives
+        shell: bash
+        env:
+          ARTIFACT: cs2rtv
+          EXTRA: ""
+          TAG: ${{ github.ref_name }}
+        run: bash mm-utils/build/ci/release/archive.sh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release/*.zip
+          generate_release_notes: true
+          # A user-owned PAT makes your account the release author instead of github-actions[bot].
+          # Add a repository secret named RELEASE_PAT (Contents: read and write) to use it.
+          token: ${{ secrets.RELEASE_PAT || github.token }}
