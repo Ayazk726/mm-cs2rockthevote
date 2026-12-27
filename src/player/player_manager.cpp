@@ -1,5 +1,6 @@
 #include "player_manager.h"
 #include "src/config/config.h"
+#include "src/whitelist/whitelist_bridge.h"
 #include "sdk/entity/ccsplayercontroller.h"
 
 RTVPlayerManager g_RTVPlayerManager;
@@ -37,7 +38,7 @@ bool RTVPlayerManager::IsEligible(int slot) const
 	}
 
 	// Read live rather than tracking team changes, the controller is the only source that cannot go stale.
-	return g_RTVConfig.general.includeSpectator || GetTeam(slot) != CS_TEAM_SPECTATOR;
+	return g_RTVConfig.general.includeSpectator || GetTeam(slot) > CS_TEAM_SPECTATOR;
 }
 
 bool RTVPlayerManager::IsAlive(int slot)
@@ -51,7 +52,23 @@ int RTVPlayerManager::GetEligiblePlayerCount() const
 	int count = 0;
 	for (int slot = 0; slot < MAXPLAYERS; slot++)
 	{
-		count += IsEligible(slot) ? 1 : 0;
+		count += IsEligible(slot) && g_RTVWhitelist.IsPlayerAllowed(slot) ? 1 : 0;
 	}
 	return count;
+}
+
+RTVPlayerManager::Caller RTVPlayerManager::CallerOf(int slot) const
+{
+	const PlayerInfo *pi = Get(slot);
+	return {slot, pi ? pi->steamid64 : 0, m_mapSerial};
+}
+
+bool RTVPlayerManager::StillPresent(const Caller &caller) const
+{
+	if (caller.mapSerial != m_mapSerial)
+	{
+		return false;
+	}
+	const PlayerInfo *pi = Get(caller.slot);
+	return pi && pi->steamid64 == caller.steamid64;
 }

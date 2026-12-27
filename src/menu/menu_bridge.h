@@ -22,22 +22,6 @@ struct RTVMenuItem
 	std::vector<std::string> details;
 };
 
-// A heading over the rows: the first is over the items' text, each one after it over `cells` of their cells.
-struct RTVMenuColumn
-{
-	std::string label;
-	int cells = 0;
-	int sort = 0; // an arrow: 1 up, -1 down
-};
-
-// A filter: a click lists the options, the selected one again clears it.
-struct RTVMenuChip
-{
-	std::string label;
-	std::vector<std::string> options;
-	int selected = -1;
-};
-
 struct RTVMenuDef
 {
 	std::string title;
@@ -49,10 +33,12 @@ struct RTVMenuDef
 	MenuShow show = MenuShow::Display;
 	// mm-cs2menus' jump letters skip map prefixes like "kz_", matching SortMapsByName in map_lister.cpp.
 	bool mapList = false;
-	std::vector<RTVMenuChip> chips;
+	// Filters: a click lists the options, the selected one again clears it.
+	std::vector<MenuChip> chips;
 	std::function<void(int slot, int chip, int selected)> onChip;
 	std::string emptyText; // in place of the items when there are none
-	std::vector<RTVMenuColumn> columns;
+	// The first heading is over the items' text, each one after it over `cells` of their cells.
+	std::vector<MenuColumn> columns;
 	std::function<void(int slot, int column)> onColumn;
 	// A section's name and its first item.
 	std::vector<std::pair<std::string, size_t>> sections;
@@ -83,8 +69,9 @@ public:
 	bool Available() const;
 
 	// Tells the player when mm-cs2menus is missing.
-	void ShowMenu(int slot, const RTVMenuDef &def);
-	void CloseMenu(int slot);
+	MenuHandle ShowMenu(int slot, const RTVMenuDef &def);
+	// Only while it is the menu on screen.
+	void CloseMenu(int slot, MenuHandle menu);
 	bool HasMenu(int slot);
 
 	bool ShowNotice(int slot, const std::string &title, const std::string &text, const std::string &hint, float seconds, MenuItemCallback onMouse1);

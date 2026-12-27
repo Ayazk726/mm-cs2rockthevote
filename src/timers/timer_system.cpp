@@ -39,7 +39,6 @@ void RTVTimerSystem::FireNow(int id)
 		if (e.id == id && !e.killed)
 		{
 			e.killed = true;
-			// A copy: the callback may add timers, which moves the entry.
 			TimerCallback callback = e.callback;
 			callback();
 			return;
@@ -72,11 +71,9 @@ void RTVTimerSystem::Process(float curtime)
 			continue;
 		}
 
-		// Fire
-		if (entry.callback)
-		{
-			entry.callback();
-		}
+		// A copy: the callback may add timers, which moves the entry.
+		TimerCallback callback = entry.callback;
+		callback();
 
 		// Re-fetch: callback may have pushed new entries, invalidating a cached ref.
 		TimerEntry &fired = m_timers[i];
@@ -93,7 +90,11 @@ void RTVTimerSystem::Process(float curtime)
 	m_timers.erase(std::remove_if(m_timers.begin(), m_timers.end(), [](const TimerEntry &e) { return e.killed; }), m_timers.end());
 }
 
+// Marked, not cleared: a callback may call this mid-Process.
 void RTVTimerSystem::KillAll()
 {
-	m_timers.clear();
+	for (TimerEntry &e : m_timers)
+	{
+		e.killed = true;
+	}
 }

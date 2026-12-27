@@ -4,11 +4,18 @@
 #include "src/config/config.h"
 #include "sdk/entity/cgamerules.h"
 #include "src/utils/print_utils.h"
+#include "src/vote/end_of_map.h"
+#include "src/vote/map_change.h"
+#include "src/vote/map_vote.h"
+#include "utils/command_args.h"
 
 #include <tier0/convar.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 RTVTimeLimit g_RTVTimeLimit;
 
@@ -84,13 +91,14 @@ static LimitSource ResolveSource()
 {
 	const std::string &mode = g_RTVConfig.extend.mode;
 
+	// 0 is no limit: extending it would set one, maybe already over.
 	if (mode == "roundtime")
 	{
-		return Usable(RoundTimeRef()) ? LimitSource::RoundTime : LimitSource::None;
+		return Usable(RoundTimeRef()) && RoundTimeRef().Get() > 0.0f ? LimitSource::RoundTime : LimitSource::None;
 	}
 	if (mode == "timelimit")
 	{
-		return Usable(TimeLimitRef()) ? LimitSource::TimeLimit : LimitSource::None;
+		return Usable(TimeLimitRef()) && TimeLimitRef().Get() > 0.0f ? LimitSource::TimeLimit : LimitSource::None;
 	}
 
 	if (RoundStartIsPinned() && RoundTimeRef().Get() > 0.0f)
@@ -110,6 +118,17 @@ static CConVarRef<float> &SourceRef(LimitSource src)
 	return src == LimitSource::RoundTime ? RoundTimeRef() : TimeLimitRef();
 }
 
+// Minutes. The running round goes by m_iRoundTime, which a convar change alone does not reach.
+static float CurrentLimit(LimitSource src)
+{
+	CCSGameRules *rules = src == LimitSource::RoundTime ? mmu::FindGameRules() : nullptr;
+	if (rules && !rules->m_bWarmupPeriod() && rules->m_iRoundTime() > 0)
+	{
+		return rules->m_iRoundTime() / 60.0f;
+	}
+	return SourceRef(src).Get();
+}
+
 // Convars already at `minutes` are skipped, so with cs2kz loaded the first write mirrors the rest for us.
 static void WriteLimit(LimitSource src, float minutes)
 {
@@ -127,6 +146,13 @@ static void WriteLimit(LimitSource src, float minutes)
 		assign(RoundTimeDefuseRef());
 		assign(RoundTimeHostageRef());
 
+		const int seconds = static_cast<int>(RoundTimeRef().Get() * 60.0f);
+		CCSGameRules *rules = mmu::FindGameRules();
+		if (rules && !rules->m_bWarmupPeriod() && rules->m_iRoundTime() != seconds)
+		{
+			rules->SetRoundTime(seconds);
+		}
+
 		// Without a mirroring plugin the map would still expire on the old mp_timelimit.
 		CConVarRef<float> &tl = TimeLimitRef();
 		if (Usable(tl) && tl.Get() > 0.0f && tl.Get() < minutes)
@@ -139,9 +165,9 @@ static void WriteLimit(LimitSource src, float minutes)
 	assign(TimeLimitRef());
 }
 
-void RTVTimeLimit::OnMapStart(float curtime)
+void RTVTimeLimit::OnMapStart()
 {
-	m_mapStartTime = curtime;
+	m_mapStartTime = RTV_CurTime();
 	m_extendsUsed = 0;
 	ApplyRoundTimeCap();
 	LogCompetingEndConditions();
@@ -237,11 +263,6 @@ void RTVTimeLimit::RestoreRoundTimeCap()
 	}
 }
 
-LimitSource RTVTimeLimit::GetSource() const
-{
-	return ResolveSource();
-}
-
 bool RTVTimeLimit::GetTimeLeftSeconds(float &seconds) const
 {
 	CGlobalVars *globals = mmu::GetGameGlobals();
@@ -256,8 +277,7 @@ bool RTVTimeLimit::GetTimeLeftSeconds(float &seconds) const
 		return false;
 	}
 
-	CConVarRef<float> &ref = SourceRef(src);
-	float limit = ref.Get();
+	float limit = CurrentLimit(src);
 	if (limit <= 0.0f)
 	{
 		return false;
@@ -267,6 +287,12 @@ bool RTVTimeLimit::GetTimeLeftSeconds(float &seconds) const
 	float anchor = 0.0f;
 	if (CCSGameRules *rules = mmu::FindGameRules())
 	{
+		// Neither limit runs in warmup, and both clocks start over when it ends.
+		if (rules->m_bWarmupPeriod())
+		{
+			seconds = limit * 60.0f;
+			return true;
+		}
 		bool ok = src == LimitSource::RoundTime ? rules->GetRoundStartTime(anchor) : rules->GetGameStartTime(anchor);
 		if (ok)
 		{
@@ -297,7 +323,7 @@ int RTVTimeLimit::GetHeadroomMinutes() const
 		return -1;
 	}
 
-	return std::max(0, static_cast<int>(std::floor(cap - ref.Get())));
+	return std::max(0, static_cast<int>(std::floor(cap - CurrentLimit(src))));
 }
 
 bool RTVTimeLimit::ExtendLimitReached() const
@@ -340,7 +366,7 @@ ExtendResult RTVTimeLimit::Extend(int minutes)
 	GetTimeLeftSeconds(timeLeftBefore);
 
 	CConVarRef<float> &ref = SourceRef(src);
-	float before = ref.Get();
+	float before = CurrentLimit(src);
 	float target = before + static_cast<float>(minutes);
 
 	// An overdue map would swallow the extension, so rebase onto the time already spent.
@@ -369,7 +395,7 @@ ExtendResult RTVTimeLimit::Extend(int minutes)
 
 	// Read back rather than trusting the write.
 	// The engine clamps on set, and a mirroring plugin may land on a different value than the one we asked for.
-	float after = ref.Get();
+	float after = CurrentLimit(src);
 
 	// Report the playable time gained from now, not the raw convar delta,
 	// so the rebase above does not announce minutes that were already spent.
@@ -391,8 +417,72 @@ ExtendResult RTVTimeLimit::Extend(int minutes)
 	return res;
 }
 
+void RTVTimeLimit::CommandExtend(int slot, const std::string &arg)
+{
+	const ExtendCfg &cfg = g_RTVConfig.extend;
+	if (!cfg.enabled)
+	{
+		RTV_PrintToChatT(slot, "Map extending is disabled.");
+		return;
+	}
+
+	// 0 or left out: the configured step.
+	int minutes = 0;
+	if (!arg.empty() && (!mmu::ParseInt(arg, minutes) || minutes < 0))
+	{
+		RTV_PrintToChatT(slot, "%s is not a number of minutes.", arg.c_str());
+		return;
+	}
+	if (minutes == 0)
+	{
+		minutes = cfg.minutes;
+	}
+	// A configured step <= 0 switches extending off, as for the vote.
+	if (minutes <= 0)
+	{
+		RTV_PrintToChatT(slot, "Map extending is disabled.");
+		return;
+	}
+
+	if (g_MapChanger.IsScheduled())
+	{
+		RTV_PrintToChatT(slot, "A map change is already scheduled.");
+		return;
+	}
+
+	// The ballot could still pick a map, making the extension moot.
+	if (g_MapVoteManager.IsVoteActive())
+	{
+		RTV_PrintToChatT(slot, "A vote is already in progress.");
+		return;
+	}
+
+	if (ExtendLimitReached())
+	{
+		RTV_PrintToChatT(slot, "The map has reached its extension limit.");
+		return;
+	}
+
+	if (ResolveSource() == LimitSource::None)
+	{
+		RTV_PrintToChatT(slot, "This map has no time limit to extend.");
+		return;
+	}
+
+	ExtendResult res = Extend(minutes);
+	RTV_AnnounceExtend(res);
+
+	if (res.applied)
+	{
+		g_EndOfMapVote.OnMapExtended();
+	}
+}
+
 void RTVTimeLimit::LogCompetingEndConditions() const
 {
+	std::vector<std::string> warnings;
+	char line[256];
+
 	ConVarRefAbstract ignoreWin("mp_ignore_round_win_conditions");
 	bool winConditionsLive = !ignoreWin.IsValidRef() || ignoreWin.GetInt() == 0;
 
@@ -405,8 +495,10 @@ void RTVTimeLimit::LogCompetingEndConditions() const
 			ConVarRefAbstract ref(name);
 			if (ref.IsValidRef() && ref.GetInt() > 0)
 			{
-				MMU_LOG_WARN("%s is %d - the map can end on rounds before its time limit, so extending will not always keep it running.\n", name,
-							 ref.GetInt());
+				snprintf(line, sizeof(line),
+						 "%s is %d - the map can end on rounds before its time limit, so extending will not always keep it running.\n", name,
+						 ref.GetInt());
+				warnings.push_back(line);
 			}
 		}
 	}
@@ -414,7 +506,18 @@ void RTVTimeLimit::LogCompetingEndConditions() const
 	ConVarRefAbstract builtinVote("mp_endmatch_votenextmap");
 	if (!g_RTVConfig.endOfMapVote.enabled && builtinVote.IsValidRef() && builtinVote.GetInt() != 0)
 	{
-		MMU_LOG_WARN("mp_endmatch_votenextmap is enabled - the game's own next-map vote will compete with RTV's. Set it to 0.\n");
+		warnings.push_back("mp_endmatch_votenextmap is enabled - the game's own next-map vote will compete with RTV's. Set it to 0.\n");
+	}
+
+	// Runs every map start: log only changes.
+	static std::vector<std::string> s_lastWarnings;
+	if (warnings != s_lastWarnings)
+	{
+		for (const std::string &warning : warnings)
+		{
+			MMU_LOG_WARN("%s", warning.c_str());
+		}
+		s_lastWarnings = std::move(warnings);
 	}
 }
 
@@ -438,7 +541,8 @@ void RTVTimeLimit::PrintStatus() const
 		float roundStart = -1.0f;
 		rules->GetGameStartTime(gameStart);
 		rules->GetRoundStartTime(roundStart);
-		MMU_LOG_INFO("Gamerules: phase %d, game start %.1f, round start %.1f.\n", rules->m_gamePhase(), gameStart, roundStart);
+		MMU_LOG_INFO("Gamerules: phase %d, warmup %d, game start %.1f, round start %.1f, round time %d s.\n", rules->m_gamePhase(),
+					 rules->m_bWarmupPeriod(), gameStart, roundStart, rules->m_iRoundTime());
 	}
 	else
 	{
